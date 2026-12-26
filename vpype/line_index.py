@@ -70,16 +70,22 @@ class LineIndex:
         return self.lines[idx]
 
     def _find_best_join(
-        self, line: np.ndarray, max_dist: float, *, prepend: bool, flip: bool
+        self,
+        line: np.ndarray,
+        max_dist: float,
+        *,
+        prepend: bool,
+        flip: bool,
+        max_angle: float | None = None,
     ) -> tuple[int | None, bool]:
-        """Prefer a straight continuation over a closer turn within the distance limit.
+        """Find the best continuation within the distance and optional turn-angle limits.
 
         The index must have been created with `reverse=True`.
         """
         p = line[0] if prepend else line[-1]
         inward = self._endpoint_direction(line, reverse=not prepend)
         direction = -inward if inward is not None else None
-        best: tuple[bool, float, bool, int] | None = None
+        best: tuple[float, float, bool, int] | None = None
 
         for index, reverse in ((self.index, False), (self.rindex, True)):
             if not flip and reverse != prepend:
@@ -93,14 +99,24 @@ class LineIndex:
                 if distance >= max_dist:
                     continue
                 other_direction = self._endpoint_direction(other, reverse=reverse)
-                straight = (
-                    direction is not None
-                    and other_direction is not None
-                    and abs(cmath.phase(other_direction / direction)) <= _STRAIGHT_ANGLE
+                angle = (
+                    abs(cmath.phase(other_direction / direction))
+                    if direction is not None and other_direction is not None
+                    else None
                 )
-                # Prioritize co-linear, same-direction tangents; otherwise retain proximity.
+                if max_angle is not None:
+                    if angle is None or not (
+                        angle <= max_angle
+                        or math.isclose(angle, max_angle, rel_tol=0, abs_tol=1e-12)
+                    ):
+                        continue
+                    priority = angle
+                else:
+                    # Preserve straight-first, proximity-second behavior without a limit.
+                    priority = float(not (angle is not None and angle <= _STRAIGHT_ANGLE))
+
                 # If both orientations are tied, prefer forward, then the original index.
-                key = (not straight, distance, reverse, idx)
+                key = (priority, distance, reverse, idx)
                 if best is None or key < best:
                     best = key
 
