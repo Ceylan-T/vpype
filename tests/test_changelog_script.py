@@ -299,3 +299,130 @@ def test_build_rejects_malformed_fragment(changelog, tmp_path, monkeypatch, caps
 )
 def test_join_names(changelog, names, expected):
     assert changelog._join_names(names) == expected
+
+
+def test_last_release_tag(changelog, tmp_path):
+    git(tmp_path, "branch", "-M", "master")
+    git(tmp_path, "switch", "-qc", "release/1.10.0")
+    commit(tmp_path, "Release 1.10.0")
+    git(tmp_path, "tag", "1.10.0rc1")
+    git(tmp_path, "tag", "1.10.0")
+    git(tmp_path, "tag", "1.9.0")
+    git(tmp_path, "switch", "-q", "master")
+
+    # `1.10.0` is found although it is not an ancestor of `master`
+    assert changelog.last_release_tag("1.11.0") == "1.10.0"
+    assert changelog.last_release_tag("1.10.0") == "1.9.0"
+    assert changelog.last_release_tag("1.9.1") == "1.9.0"
+    with pytest.raises(changelog.ChangelogError, match="no release tag before 1.0.0"):
+        changelog.last_release_tag("1.0.0")
+
+
+@pytest.mark.parametrize("patch_release", [False, True])
+def test_fetch_merged_prs_before_tag(changelog, tmp_path, monkeypatch, patch_release):
+    """PRs merged to `master` before the previous release was tagged on its branch."""
+
+    def set_date(day):
+        monkeypatch.setenv("GIT_AUTHOR_DATE", f"{day}T12:00:00Z")
+        monkeypatch.setenv("GIT_COMMITTER_DATE", f"{day}T12:00:00Z")
+
+    git(tmp_path, "branch", "-M", "master")
+    git(tmp_path, "switch", "-qc", "release/1.1.0")
+    set_date("2025-02-20")
+    commit(tmp_path, "Release 1.1.0")
+    git(tmp_path, "tag", "1.1.0")
+    git(tmp_path, "switch", "-q", "master")
+    set_date("2025-02-10")
+    (tmp_path / "fix.txt").touch()
+    commit(tmp_path, "Fix crash (#4)")
+    if patch_release:
+        monkeypatch.delenv("GIT_AUTHOR_DATE")
+        monkeypatch.setenv("GIT_COMMITTER_DATE", "2025-02-25T12:00:00Z")
+        git(tmp_path, "switch", "-qc", "release/1.1.1", "1.1.0")
+        git(tmp_path, "cherry-pick", "master")
+
+    commands = []
+    run = changelog._run
+
+    def fake_run(*command):
+        if command[0] == "gh":
+            commands.append(command)
+            return "[]"
+        return run(*command)
+
+    monkeypatch.setattr(changelog, "_run", fake_run)
+    changelog.fetch_merged_prs("1.1.0")
+    assert "merged:>=2025-02-09" in commands[0]
+
+
+def test_build_after_cherry_picks(changelog, tmp_path, monkeypatch, capsys):
+    """Fixes merged to `master`, and cherry-picked to a release branch."""
+    prs = {
+        n: changelog.PullRequest(n, f"PR {n}", labels, "alice")
+        for n, labels in {4: set(), 5: {"bug"}, 6: set(), 7: set(), 8: set()}.items()
+    }
+    monkeypatch.setattr(changelog, "fetch_merged_prs", lambda _: prs)
+
+    def build(*args):
+        monkeypatch.setattr(sys, "argv", ["changelog.py", "build", *args])
+        assert changelog.main() == 0
+        return capsys.readouterr()
+
+    git(tmp_path, "branch", "-M", "master")
+    git(tmp_path, "branch", "release/1.1.0")
+    write_fragment(tmp_path, "crash.md", "bugfix", "Fixed a crash")
+    commit(tmp_path, "Fix crash (#4)")
+    (tmp_path / "bug.txt").touch()
+    commit(tmp_path, "Fix bug (#5)")
+    write_fragment(tmp_path, "foo.md", "feature", "Added `foo`")
+    commit(tmp_path, "Add foo (#6)")
+
+    git(tmp_path, "switch", "-q", "release/1.1.0")
+    commit(tmp_path, "Bump version")
+    git(tmp_path, "cherry-pick", "master~2", "master~1", "master")
+    build("1.1.0", "--date", "2025-02-01")
+    commit(tmp_path, "Release 1.1.0")
+    git(tmp_path, "tag", "1.1.0")
+
+    git(tmp_path, "switch", "-q", "master")
+    write_fragment(tmp_path, "bar.md", "feature", "Added `bar`")
+    commit(tmp_path, "Add bar (#7)")
+    git(tmp_path, "merge", "--squash", "release/1.1.0")
+    commit(tmp_path, "Release 1.1.0 (#9)")
+    write_fragment(tmp_path, "foo.md", "feature", "Added `foo`, now faster")
+    commit(tmp_path, "Improve foo (#8)")
+    assert (tmp_path / "changelog.d" / "crash.md").exists()  # left behind by the merge
+
+    result = build("1.2.0rc1")
+    assert "crash.md is already released" in result.err
+    assert "foo.md is partly released (#6)" in result.err
+    text = (tmp_path / "CHANGELOG.md").read_text(encoding="utf-8")
+    section = text[text.index("## 1.2.0") : text.index("## 1.1.0")]
+    assert [line for line in section.splitlines() if line.startswith("* ")] == [
+        "* Added `foo`, now faster (#6, #8, thanks to @alice)",
+        "* Added `bar` (#7, thanks to @alice)",
+    ]
+    assert list((tmp_path / "changelog.d").iterdir()) == []
+
+
+def test_notes(changelog, tmp_path, monkeypatch, capsys):
+    def notes(version):
+        monkeypatch.setattr(sys, "argv", ["changelog.py", "notes", version])
+        code = changelog.main()
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
+
+    assert notes("1.0.0") == (0, "### Bug fixes\n\n* Fixed something\n", "")
+
+    code, out, _ = notes("1.1.0rc1")  # the date is only needed for the final release
+    assert code == 0
+    assert "Fixed an old bug" in out and "Fixed something" not in out
+    code, _, err = notes("1.1.0")
+    assert code == 1 and "release date of 1.1.0 is not set" in err
+
+    code, _, err = notes("1.2.0")
+    assert code == 1 and "no section for 1.2.0" in err
+
+    write_fragment(tmp_path, "foo.md", "feature", "Added `foo`")
+    code, _, err = notes("1.1.0rc1")
+    assert code == 1 and "foo.md" in err
