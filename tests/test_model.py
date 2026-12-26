@@ -437,6 +437,72 @@ def test_line_collection_merge_tolerance_is_exclusive():
     assert len(lc) == 1
 
 
+@pytest.mark.parametrize(
+    ("lines", "angle", "flip", "expected"),
+    [
+        # A sharp turn is closer, but is above the angular limit.
+        (
+            [[0, 10], [10, 10 + 10j], [10.1, 20 + 1j]],
+            10,
+            True,
+            [[0, 10, 10.1, 20 + 1j], [10, 10 + 10j]],
+        ),
+        (
+            [[0, 10], [10, 10 + 10j], [10.1, 20 + 1j]],
+            5,
+            True,
+            [[0, 10], [10, 10 + 10j], [10.1, 20 + 1j]],
+        ),
+        # Both non-straight candidates satisfy the limit: choose the shallower turn.
+        (
+            [[0, 10], [10, 20 + 1.5j], [10.1, 20 + 1j]],
+            10,
+            True,
+            [[0, 10, 10.1, 20 + 1j], [10, 20 + 1.5j]],
+        ),
+        # The angular boundary is inclusive.
+        ([[0, 10], [10, 10 + 10j]], 90, False, [[0, 10, 10, 10 + 10j]]),
+        ([[0, 10], [10, 10 + 10j]], 89, False, [[0, 10], [10, 10 + 10j]]),
+        ([[0, 10], [10.125, 20]], 0, False, [[0, 10, 10.125, 20]]),
+        # Repeated endpoint vertices are ignored when computing tangents.
+        ([[0, 10, 10], [10, 10, 20]], 0, False, [[0, 10, 10, 10, 10, 20]]),
+        # Prepending and reversing each respect the angle limit and flip flag.
+        ([[10, 20], [0, 10]], 0, False, [[0, 10, 10, 20]]),
+        ([[0, 10], [20, 10]], 0, True, [[0, 10, 10, 20]]),
+        ([[0, 10], [20, 10]], 0, False, [[0, 10], [20, 10]]),
+        # A degenerate path has no turn angle and cannot satisfy an explicit limit.
+        ([[0, 10], [10, 10]], 180, True, [[0, 10], [10, 10]]),
+        # A U-turn is accepted at 180° only (without flipping).
+        ([[0, 10], [10, 5]], 180, False, [[0, 10, 10, 5]]),
+        ([[0, 10], [10, 5]], 179, False, [[0, 10], [10, 5]]),
+    ],
+)
+def test_line_collection_merge_max_angle(lines, angle, flip, expected):
+    lc = LineCollection(lines)
+    lc.merge(0.2, flip=flip, max_angle=np.radians(angle))
+    assert lc == LineCollection(expected)
+
+
+def test_line_collection_merge_max_angle_preserves_exclusive_distance():
+    lc = LineCollection([[0, 10], [10.125, 20]])
+    lc.merge(0.125, max_angle=0)
+    assert lc == LineCollection([[0, 10], [10.125, 20]])
+
+
+def test_line_collection_merge_max_angle_prepend_rejects_turn():
+    lc = LineCollection([[10, 20], [10j, 10]])
+    lc.merge(0.2, flip=False, max_angle=np.radians(10))
+    assert lc == LineCollection([[10, 20], [10j, 10]])
+
+
+@pytest.mark.parametrize("angle", [-1, np.pi + 0.01, np.inf, np.nan])
+def test_line_collection_merge_invalid_max_angle(angle):
+    lc = LineCollection([[0, 10], [10, 20]])
+    with pytest.raises(ValueError, match="max_angle"):
+        lc.merge(0.2, max_angle=angle)
+    assert lc == LineCollection([[0, 10], [10, 20]])
+
+
 def test_line_collection_merge_straight_with_rounded_coordinates():
     """Rounding makes collinear segments slightly non-parallel, they must still be matched."""
 
